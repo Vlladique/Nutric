@@ -1,0 +1,17 @@
+.DS_Store
+.idea/
+.android-local/
+.checks/
+.gradle/
+**/build/
+local.properties
+*.apk
+*.log
+.env
+.env.*
+*.jks
+*.keystore
+server/.venv/
+__pycache__/
+*.py[cod]
+/app/src/main/assets/about/author.jpg
