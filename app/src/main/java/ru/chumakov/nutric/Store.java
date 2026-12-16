@@ -41,7 +41,11 @@ final class Store extends SQLiteOpenHelper {
     private final Context context;
 
     Store(Context context) {
-        super(context, "nutric.db", null, 2);
+        this(context,"nutric.db");
+    }
+
+    Store(Context context,String databaseName) {
+        super(context, databaseName, null, 3);
         this.context = context.getApplicationContext();
     }
 
@@ -76,15 +80,89 @@ final class Store extends SQLiteOpenHelper {
             throw new IllegalStateException("Не удалось загрузить справочник продуктов", e);
         }
         insertSoapNote(db);
+        addVersionThree(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion==1 && newVersion==2) {
+        if (oldVersion<2) {
             db.execSQL("ALTER TABLE meal ADD COLUMN note_only INTEGER NOT NULL DEFAULT 0 CHECK(note_only IN (0,1))");
             insertSoapNote(db);
-            return;
         }
-        throw new IllegalStateException("Отсутствует миграция Nutric");
+        if (oldVersion < 3) addVersionThree(db);
+    }
+
+    private void addVersionThree(SQLiteDatabase db) {
+        db.execSQL("ALTER TABLE account ADD COLUMN recovery BLOB");
+        db.execSQL("CREATE TABLE photo_cache(owner INTEGER, fingerprint TEXT, labels TEXT, saved INTEGER, PRIMARY KEY(owner,fingerprint))");
+        DiarySync.migrate(db);
+    }
+
+    // Only the digest of the random, single-use recovery code is stored.
+    String newRecoveryCode(long owner) {
+        String code = java.util.UUID.randomUUID().toString().replace("-", "");
+        ContentValues v = new ContentValues();
+        v.put("recovery", digest(code));
+        if (getWritableDatabase().update("account",v,"id=?",new String[]{Long.toString(owner)})!=1)
+            throw new IllegalStateException("Нет аккаунта");
+        return code;
+    }
+
+    boolean resetPassword(String login, String code, char[] password) {
+        byte[] salt = new byte[16];
+        new SecureRandom().nextBytes(salt);
+        ContentValues v = new ContentValues();
+        v.put("salt", salt);
+        v.put("hash", passwordHash(password,salt));
+        v.putNull("recovery");
+        String normalized = code.toLowerCase(Locale.ROOT).replace("-","").replace(" ","");
+        try (Cursor c = getReadableDatabase().rawQuery("SELECT id,recovery FROM account WHERE login=?",
+                new String[]{login.toLowerCase(Locale.ROOT)})) {
+            if (!c.moveToFirst() || c.isNull(1) || !MessageDigest.isEqual(c.getBlob(1),digest(normalized))) return false;
+            return getWritableDatabase().update("account",v,"id=? AND recovery IS NOT NULL",
+                    new String[]{c.getString(0)})==1;
+        }
+    }
+
+    static byte[] digest(String value) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+        } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+    }
+
+    List<String> cachedLabels(long owner, String fingerprint) throws org.json.JSONException {
+        try (Cursor c = getReadableDatabase().rawQuery(
+                "SELECT labels FROM photo_cache WHERE owner=? AND fingerprint=? AND saved>?",
+                new String[]{Long.toString(owner),fingerprint,Long.toString(System.currentTimeMillis()-604800000L)})) {
+            if (!c.moveToFirst()) return null;
+            JSONArray array = new JSONArray(c.getString(0));
+            List<String> labels = new ArrayList<>();
+            for (int i=0;i<array.length();i++) labels.add(array.getString(i));
+            return labels;
+        }
+    }
+
+    void cacheLabels(long owner, String fingerprint, List<String> labels) {
+        if (labels.isEmpty()) return;
+        SQLiteDatabase db=getWritableDatabase();
+        db.execSQL("INSERT OR REPLACE INTO photo_cache VALUES(?,?,?,?)",
+                new Object[]{owner,fingerprint,new JSONArray(labels).toString(),System.currentTimeMillis()});
+        db.execSQL("DELETE FROM photo_cache WHERE owner=? AND rowid NOT IN "
+                +"(SELECT rowid FROM photo_cache WHERE owner=? ORDER BY saved DESC,rowid DESC LIMIT 50)",
+                new Object[]{owner,owner});
+    }
+
+    void clearCache(long owner) {
+        getWritableDatabase().delete("photo_cache","owner=?",new String[]{Long.toString(owner)});
+    }
+
+    private void notifyChange(long owner) {
+        if (owner>0 && getDatabaseName()!=null) SyncJob.schedule(context,owner);
+    }
+
+    int cacheCount(long owner) {
+        return (int) android.database.DatabaseUtils.longForQuery(getReadableDatabase(),
+            "SELECT count(*) FROM photo_cache WHERE owner=? AND saved>?",
+            new String[]{Long.toString(owner),Long.toString(System.currentTimeMillis()-604800000L)});
     }
 
     private void insertSoapNote(SQLiteDatabase db) {
@@ -203,7 +281,7 @@ final class Store extends SQLiteOpenHelper {
     List<Meal> meals(long owner) {
         List<Meal> result = new ArrayList<>();
         try (Cursor c = getReadableDatabase().rawQuery(
-                "SELECT id,name,day,grams,kcal,protein,fat,carbs,note_only FROM meal WHERE owner=? ORDER BY day DESC,id DESC",
+                "SELECT id,name,day,grams,kcal,protein,fat,carbs,note_only FROM meal WHERE owner=? AND deleted=0 ORDER BY day DESC,id DESC",
                 new String[]{Long.toString(owner)})) {
             while (c.moveToNext()) result.add(new Meal(c.getLong(0), c.getString(1), c.getString(2),
                     c.getDouble(3), nutrients(c, 4), null, c.getInt(8)!=0));
@@ -213,7 +291,7 @@ final class Store extends SQLiteOpenHelper {
 
     Meal meal(long owner, long id) {
         try (Cursor c = getReadableDatabase().rawQuery(
-                "SELECT id,name,day,grams,kcal,protein,fat,carbs,photo,note_only FROM meal WHERE id=? AND owner=?",
+                "SELECT id,name,day,grams,kcal,protein,fat,carbs,photo,note_only FROM meal WHERE id=? AND owner=? AND deleted=0",
                 ids(id, owner))) {
             return c.moveToFirst() ? new Meal(c.getLong(0), c.getString(1), c.getString(2),
                     c.getDouble(3), nutrients(c, 4), c.getBlob(8), c.getInt(9)!=0) : null;
@@ -226,11 +304,33 @@ final class Store extends SQLiteOpenHelper {
         v.put("grams", grams);
         if (photo != null) v.put("photo", photo);
         else v.putNull("photo");
-        return writeOwned("meal", owner, id, v);
+        SQLiteDatabase db=getWritableDatabase();
+        long saved;
+        db.beginTransaction();
+        try {
+            v.put("deleted",0);
+            saved=writeOwned("meal",owner,id,v);
+            DiarySync.mark(db,owner,saved);
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        notifyChange(owner);
+        return saved;
     }
 
     void deleteMeal(long owner, long id) {
-        getWritableDatabase().delete("meal", "id=? AND owner=?", ids(id, owner));
+        SQLiteDatabase db=getWritableDatabase();
+        if (owner==0) {
+            db.delete("meal","id=? AND owner=?",ids(id,owner));
+            return;
+        }
+        db.beginTransaction();
+        try {
+            db.execSQL("UPDATE meal SET deleted=1,photo=NULL,name='',day='',grams=1,kcal=0,protein=0,fat=0,carbs=0 "
+                    +"WHERE id=? AND owner=?",ids(id,owner));
+            DiarySync.mark(db,owner,id);
+            db.setTransactionSuccessful();
+        } finally { db.endTransaction(); }
+        notifyChange(owner);
     }
 
     private long writeOwned(String table, long owner, long id, ContentValues v) {

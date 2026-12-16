@@ -83,6 +83,9 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(404, {"error": "unknown endpoint"})
 
     def do_POST(self):
+        if self.path == "/sync" and getattr(self.server, "diary", None):
+            self.server.diary.handle(self)
+            return
         if self.path != "/recognize":
             self.respond(404, {"error": "unknown endpoint"})
             return
@@ -123,13 +126,21 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--local-model", metavar="ONNX", help="Run MobileNet locally using this model file")
+    parser.add_argument("--sync", action="store_true", help="Enable paired diary sync on loopback")
     args = parser.parse_args()
+    if args.sync and args.host != "127.0.0.1":
+        parser.error("--sync requires local loopback")
     classifier = None
     if args.local_model:
         from local_vision import LocalVision
         classifier = LocalVision(args.local_model)
     with ThreadingHTTPServer((args.host, args.port), Handler) as server:
         server.local_classifier = classifier
+        if args.sync:
+            from diary_sync import Diary
+            from pathlib import Path
+            server.diary = Diary(Path(__file__).resolve().parent.parent / ".nutric-sync")
+            print("Код подключения хранится в", server.diary.key, flush=True)
         print(f"Nutric server http://{args.host}:{args.port}", flush=True)
         server.serve_forever()
 

@@ -15,7 +15,8 @@ android {
         applicationId = "ru.chumakov.nutric"
         minSdk = 28
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        testInstrumentationRunner = "ru.chumakov.nutric.NutricChecks"
+        versionCode = 2
+        versionName = "1.1"
     }
 }

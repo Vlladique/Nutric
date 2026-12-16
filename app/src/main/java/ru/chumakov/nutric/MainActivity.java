@@ -47,6 +47,9 @@ public final class MainActivity extends Activity {
     private enum Tab { TODAY, DIARY, RECIPES, PRODUCTS }
     private final ExecutorService requests = Executors.newSingleThreadExecutor();
     private Store store;
+    private DiaryController controller;
+    private int requestedMinute=-1;
+    private static final int NOTIFY=22;
     private SharedPreferences prefs;
     private Ui ui;
     private LinearLayout body;
@@ -66,11 +69,19 @@ public final class MainActivity extends Activity {
         prefs = getSharedPreferences("nutric", MODE_PRIVATE);
         owner = prefs.getLong("owner", 0);
         store = new Store(this);
+        controller=new DiaryController(store,owner);
+        SyncJob.schedule(this,owner);
+        Reminder.schedule(this);
         if (state != null) {
             String remembered = state.getString("tab");
             if (remembered != null) tab = Tab.valueOf(remembered);
         }
-        showTab(tab);
+        showTab("ru.chumakov.nutric.REMIND".equals(getIntent().getAction()) ? Tab.DIARY : tab);
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if ("ru.chumakov.nutric.REMIND".equals(intent.getAction()) && back==null) showTab(Tab.DIARY);
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -113,7 +124,7 @@ public final class MainActivity extends Activity {
         scroll.addView(center);
         body = ui.column();
         body.setPadding(ui.dp(20),ui.dp(13),ui.dp(20),ui.dp(24));
-        int max = ui.dp(650);
+        int max = ui.dp(tab==Tab.TODAY && goBack==null?920:650);
         int width = Math.min(max, getResources().getDisplayMetrics().widthPixels);
         center.addView(body, new FrameLayout.LayoutParams(width, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
 
@@ -127,9 +138,11 @@ public final class MainActivity extends Activity {
         masthead.addView(settings, new LinearLayout.LayoutParams(-2,-2));
         ui.add(body,masthead,0);
 
-        TextView heading = ui.text(title, 31, ui.ink, true);
-        heading.setAccessibilityHeading(true);
-        ui.add(body, heading, 14);
+        if (!title.isEmpty()) {
+            TextView heading = ui.text(title, 28, ui.ink, true);
+            heading.setAccessibilityHeading(true);
+            ui.add(body, heading, 10);
+        }
 
         if (goBack == null) {
             LinearLayout nav = ui.row();
@@ -139,6 +152,13 @@ public final class MainActivity extends Activity {
             for (Tab t : Tab.values()) {
                 TextView item = ui.action(labels[t.ordinal()], t==tab, () -> showTab(t));
                 item.setTextSize(13);
+                item.setSelected(t==tab);
+                item.setTextColor(t==tab?ui.green:ui.muted);
+                ui.pressable(item,t==tab?ui.mint:ui.card,0,6);
+                item.setCompoundDrawablesWithIntrinsicBounds(0,new int[]{R.drawable.nav_today,R.drawable.nav_diary,
+                        R.drawable.nav_recipe,R.drawable.nav_catalog}[t.ordinal()],0,0);
+                item.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(t==tab?ui.green:ui.muted));
+                item.setCompoundDrawablePadding(ui.dp(3));
                 item.setPadding(ui.dp(4),ui.dp(8),ui.dp(4),ui.dp(8));
                 ui.weighted(nav, item, t.ordinal()==0 ? 0 : 4);
             }
@@ -152,13 +172,14 @@ public final class MainActivity extends Activity {
         super.onConfigurationChanged(config);
         if (body != null) {
             android.view.ViewGroup.LayoutParams lp = body.getLayoutParams();
-            lp.width = Math.min(ui.dp(650), getResources().getDisplayMetrics().widthPixels);
+            lp.width = Math.min(ui.dp(tab==Tab.TODAY && back==null?920:650), getResources().getDisplayMetrics().widthPixels);
             body.setLayoutParams(lp);
         }
     }
 
     private void showTab(Tab target) {
         hideKeyboard();
+        if (target==Tab.TODAY) controller.selectDay(6);
         tab = target;
         switch (target) {
             case TODAY -> today();
@@ -169,53 +190,55 @@ public final class MainActivity extends Activity {
     }
 
     private void today() {
-        startScreen("Сегодня", null);
-        LocalDate date = LocalDate.now();
-        Nutrition day = Nutrition.ZERO;
-        int count = 0;
-        for (Store.Meal m : store.meals(owner)) {
-            if (!m.noteOnly() && m.date().equals(date.toString())) {
-                day = day.add(m.total());
-                count++;
-            }
+        startScreen("",null);
+        newDayView();
+        if (controller.draft!=null) {
+            DiaryController.Draft draft=controller.draft;
+            section("Черновик порции");
+            message(draft.name()+"  ·  "+draft.grams()+" г");
+            actions(body,"Продолжить",()->mealForm(draft.name(),draft.per100(),0,100,draft.date(),
+                    draft.photo(),this::today,draft.grams()),"Убрать",()->{controller.draft=null;today();});
         }
-        LinearLayout hero = ui.panel();
-        hero.setBackground(ui.shape(ui.mint, 0, 14));
-        ui.add(hero, ui.text(date.format(DateTimeFormatter.ofPattern("d MMMM, EEEE", RU)),14,ui.muted,false),0);
-        LinearLayout amount = ui.row();
-        amount.setGravity(Gravity.BOTTOM);
-        amount.addView(ui.text(f(day.calories),44,ui.ink,true));
-        TextView unit = ui.text(" ккал",18,ui.green,true);
-        unit.setPadding(0,0,0,ui.dp(7));
-        amount.addView(unit);
-        ui.add(hero,amount,2);
-        ui.add(hero,macroColumns(day),3);
-        ui.add(body,hero,10);
-        actions(body,"Добавить порцию",this::chooseSource,"По фото",this::photoScreen);
-        section("За день");
-        message(count==0 ? "За сегодня пока нет записей." : "Записей в дневнике — "+count);
-        if (!store.recipes(owner).isEmpty()) {
-            section("Сохранённые рецепты");
-            for (Store.Recipe r : store.recipes(owner)) {
-                card(body, r.name(), f(r.cooked())+" г готового блюда", () -> recipeDetail(r));
+        List<Store.Recipe> recipes=store.recipes(owner);
+        if (!recipes.isEmpty()) {
+            section("Мои рецепты");
+            for (Store.Recipe r:recipes) {
+                card(body,r.name(),f(r.cooked())+" г готового блюда",()->recipeDetail(r));
             }
         } else {
-            ui.add(body,ui.action("Загрузить пример для показа",false,this::addSample),12);
+            ui.add(body,ui.action("Добавить пример с рисом и курицей",false,this::addSample),16);
         }
         ui.add(body,ui.text("Ты не ты, когда голоден 💀",13,ui.muted,false),16);
     }
 
-    private View macroColumns(Nutrition n) {
-        LinearLayout row=ui.row();
-        String[] names={"Белки","Жиры","Углеводы"};
-        double[] values={n.protein,n.fat,n.carbs};
-        for (int i=0;i<names.length;i++) {
-            LinearLayout stack=ui.column();
-            ui.add(stack,ui.text(f(values[i])+" г",18,ui.ink,true),0);
-            ui.add(stack,ui.text(names[i],12,ui.muted,false),0);
-            ui.weighted(row,stack,8*i);
-        }
-        return row;
+    private void newDayView() {
+        DiaryView view=new DiaryView(ui,body,i->{controller.selectDay(i);today();},
+                this::mealDetail,this::goalDialog,this::chooseSource,this::photoScreen);
+        controller.display(view,prefs.getInt("goal"+owner,0));
+    }
+
+    private void goalDialog() {
+        int current=prefs.getInt("goal"+owner,0);
+        EditText amount=ui.input("ккал в день",current==0?"":String.valueOf(current),InputType.TYPE_CLASS_NUMBER);
+        LinearLayout wrap=ui.column();
+        wrap.setPadding(ui.dp(22),ui.dp(12),ui.dp(22),0);
+        ui.add(wrap,amount,0);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Моя цель на день").setView(wrap)
+                .setNegativeButton("Отмена",null).setPositiveButton("Сохранить",null)
+                .setNeutralButton("Без цели",(d,w)->{prefs.edit().remove("goal"+owner).apply();today();}).show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            double value=parse(string(amount));
+            if (!(value>=1 && value<=100000 && value==Math.rint(value))) {
+                amount.setError("Введите целое число от 1 до 100 000");return;
+            }
+            prefs.edit().putInt("goal"+owner,(int)value).apply();
+            dialog.dismiss();
+            today();
+        });
+    }
+
+    private String portionDate() {
+        return (tab==Tab.TODAY?controller.date():LocalDate.now()).toString();
     }
 
     private void addSample() {
@@ -281,7 +304,7 @@ public final class MainActivity extends Activity {
     private void mealDetail(long id) {
         Store.Meal m=store.meal(owner,id);
         if (m==null) { showTab(Tab.DIARY); return; }
-        startScreen(m.name(),()->showTab(Tab.DIARY));
+        startScreen(m.name(),tab==Tab.TODAY?this::today:()->showTab(Tab.DIARY));
         if (m.noteOnly()) {
             message(m.date()+"  •  Заметка");
             showSoapNote();
@@ -307,20 +330,31 @@ public final class MainActivity extends Activity {
             .setItems(names.toArray(new String[0]),(dialog,index)->{
                 if (index < recipes.size()) {
                     Store.Recipe r=recipes.get(index);
-                    mealForm(r.name(),r.total().portion(100,r.cooked()),0,150,LocalDate.now().toString(),null,()->showTab(tab));
+                    mealForm(r.name(),r.total().portion(100,r.cooked()),0,150,portionDate(),null,()->showTab(tab));
                 } else {
                     Store.Product p=products.get(index-recipes.size());
-                    mealForm(p.name(),p.per100(),0,100,LocalDate.now().toString(),null,()->showTab(tab));
+                    mealForm(p.name(),p.per100(),0,100,portionDate(),null,()->showTab(tab));
                 }
             }).show();
     }
 
     private void mealForm(String original, Nutrition per100, long id, double startingWeight,
                           String startDate, byte[] originalPhoto, Runnable returnTo) {
+        mealForm(original,per100,id,startingWeight,startDate,originalPhoto,returnTo,null);
+    }
+
+    private void mealForm(String original, Nutrition per100, long id, double startingWeight,
+                          String startDate, byte[] originalPhoto, Runnable returnTo,String draftWeight) {
         startScreen(id == 0 ? "Новая порция" : "Изменить порцию",returnTo);
         EditText name=ui.field(body,"Название",original,false);
         EditText date=ui.field(body,"Дата",startDate,false);
-        EditText weight=ui.field(body,"Вес порции, г",inputNumber(startingWeight),true);
+        date.setFocusable(false);
+        date.setOnClickListener(v->{
+            LocalDate current=LocalDate.parse(string(date));
+            new android.app.DatePickerDialog(this,(picker,y,m,d)->date.setText(LocalDate.of(y,m+1,d).toString()),
+                    current.getYear(),current.getMonthValue()-1,current.getDayOfMonth()).show();
+        });
+        EditText weight=ui.field(body,"Вес порции, г",draftWeight==null?inputNumber(startingWeight):draftWeight,true);
         LinearLayout preview=ui.column();
         ui.add(body,preview,8);
         Runnable calculate=()->{
@@ -346,9 +380,23 @@ public final class MainActivity extends Activity {
         ui.add(body,ui.action("Сохранить порцию",true,()->{
             if (!required(name) || !validDate(date) || !positive(weight)) return;
             store.saveMeal(owner,id,string(name),string(date),parse(string(weight)),per100,photo[0]);
+            if (draftWeight!=null) controller.draft=null;
             toast("Порция сохранена");
+            diaryFilter=string(date).equals(LocalDate.now().toString())?"Сегодня":"Весь дневник";
+            diarySearch="";
             showTab(Tab.DIARY);
         }),13);
+        if (id==0) ui.add(body,ui.action("Отложить до конца сеанса",false,()->{
+            if (!required(name)||!validDate(date)) return;
+            Runnable save=()->{
+                controller.draft=new DiaryController.Draft(string(name),string(date),string(weight),per100,photo[0]);
+                showTab(Tab.TODAY);
+            };
+            if (controller.draft!=null && draftWeight==null)
+                new AlertDialog.Builder(this).setTitle("Заменить черновик?").setNegativeButton("Отмена",null)
+                        .setPositiveButton("Заменить",(d,w)->save.run()).show();
+            else save.run();
+        }),8);
     }
 
     private void recipes() {
@@ -520,8 +568,33 @@ public final class MainActivity extends Activity {
         } else {
             message("Вход выполнен · "+prefs.getString("login",""));
             ui.add(body,ui.action("Выйти в гостевой режим",false,()->{
-                owner=0; prefs.edit().remove("owner").remove("login").apply(); showTab(Tab.TODAY);
+                SyncJob.cancel(this);
+                owner=0;
+                resetSession();
+                prefs.edit().remove("owner").remove("login").apply(); showTab(Tab.TODAY);
             }),9);
+        }
+        if (owner>0) {
+            ui.add(body,ui.action("Код восстановления",false,this::issueCode),7);
+            ui.add(body,ui.action("Синхронизация дневника",false,this::syncScreen),7);
+        }
+        section("Напоминания");
+        int minutes=prefs.getInt("remind",-1);
+        String time=minutes<0?"Настроить напоминание":String.format(RU,"Ежедневно около %02d:%02d",minutes/60,minutes%60);
+        ui.add(body,ui.action(time,false,()->new android.app.TimePickerDialog(this,
+                (picker,h,m)->setReminder(h*60+m),minutes<0?19:minutes/60,minutes<0?0:minutes%60,true).show()),7);
+        if (minutes>=0) {
+            if (!Reminder.allowed(this)) message("Уведомления отключены в настройках Android.");
+            actions(body,"Проверить",()->{
+                if (Reminder.allowed(this)) Reminder.send(this);
+                else startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName()));
+            },"Выключить",()->{
+                prefs.edit().remove("remind").apply();
+                Reminder.schedule(this);
+                getSystemService(android.app.NotificationManager.class).cancel(52);
+                profile();
+            });
         }
         section("Внешний вид");
         ui.add(body,ui.action("Настроить тему",false,()->choose("Тема",new String[]{"Как в системе","Светлая","Тёмная"},picked->{
@@ -533,6 +606,9 @@ public final class MainActivity extends Activity {
         ui.add(body,ui.action("Экспорт дневника в CSV",false,this::exportDiary),7);
         ui.add(body,ui.action("О приложении",false,this::aboutApp),7);
         section("Распознавание фото");
+        ui.add(body,ui.action("Очистить кэш фото ("+store.cacheCount(owner)+")",false,()->{
+            store.clearCache(owner); profile();
+        }),7);
         EditText endpoint=ui.field(body,"Адрес сервера",prefs.getString("server",DEFAULT_SERVER),false);
         ui.add(body,ui.action("Сохранить адрес",false,()->{
             if (!PhotoApi.validBase(string(endpoint))) {endpoint.setError("Укажите адрес http:// или https://");return;}
@@ -616,9 +692,138 @@ public final class MainActivity extends Activity {
             } finally { Arrays.fill(chars,'\0'); }
             if (id<1) { toast(registration ? "Такой логин уже есть" : "Логин или пароль неверны");return; }
             owner=id;
+            resetSession();
             prefs.edit().putLong("owner",id).putString("login",string(login)).apply();
+            SyncJob.schedule(this,owner);
             showTab(Tab.TODAY);
+            if (registration) showCode();
         }),13);
+        if (!registration) ui.add(body,ui.action("Забыли пароль?",false,this::resetPassword),7);
+    }
+
+    private void resetSession() {
+        controller=new DiaryController(store,owner);
+        diarySearch=productSearch=recipeSearch="";
+        diaryFilter="Сегодня";
+        oldestFirst=false;
+    }
+
+    private void setReminder(int minutes) {
+        if (android.os.Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                !=android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestedMinute=minutes;
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},NOTIFY);
+            return;
+        }
+        if (!Reminder.allowed(this)) {
+            startActivity(new Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE,getPackageName()));
+            return;
+        }
+        prefs.edit().putInt("remind",minutes).apply();
+        Reminder.schedule(this);
+        profile();
+    }
+
+    @Override public void onRequestPermissionsResult(int code,String[] permissions,int[] results) {
+        super.onRequestPermissionsResult(code,permissions,results);
+        if (code==NOTIFY && requestedMinute>=0) {
+            if (results.length>0 && results[0]==android.content.pm.PackageManager.PERMISSION_GRANTED)
+                setReminder(requestedMinute);
+            else toast("Напоминание не включено");
+            requestedMinute=-1;
+        }
+    }
+
+    private void issueCode() {
+        startScreen("Код восстановления",this::profile);
+        message("Новый одноразовый код заменит предыдущий. Сохраните его отдельно от телефона.");
+        EditText password=ui.field(body,"Текущий пароль","",false);
+        password.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        ui.add(body,ui.action("Получить новый код",true,()->{
+            if (store.login(prefs.getString("login",""),string(password).toCharArray())!=owner) {
+                password.setError("Проверьте пароль");return;
+            }
+            hideKeyboard();profile();showCode();
+        }),12);
+    }
+
+    private void showCode() {
+        String code=store.newRecoveryCode(owner);
+        TextView value=ui.text(code.replaceAll("(.{8})(?!$)","$1-"),16,ui.ink,true);
+        value.setTextIsSelectable(true);
+        value.setTypeface(Typeface.MONOSPACE);
+        value.setPadding(ui.dp(22),ui.dp(14),ui.dp(22),ui.dp(14));
+        value.setBackgroundColor(ui.surface);
+        new AlertDialog.Builder(this).setTitle("Сохраните код восстановления")
+                .setMessage("Одноразовый код позволит задать новый пароль на этом устройстве. Нажмите и удерживайте, чтобы скопировать.")
+                .setView(value).setCancelable(false).setPositiveButton("Готово",null).show();
+    }
+
+    private void resetPassword() {
+        startScreen("Новый пароль",()->account(false));
+        message("Введите одноразовый код, полученный в этом профиле на устройстве.");
+        EditText login=ui.field(body,"Логин","",false);
+        EditText code=ui.field(body,"Код восстановления","",false);
+        EditText pass=ui.field(body,"Новый пароль","",false);
+        EditText repeat=ui.field(body,"Повторите пароль","",false);
+        for (EditText field:new EditText[]{pass,repeat,code})
+            field.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        ui.add(body,ui.action("Сменить пароль",true,()->{
+            if (!required(login)||!required(code)||!required(pass)) return;
+            if (string(pass).length()<6) {pass.setError("Минимум 6 символов");return;}
+            if (!string(pass).equals(string(repeat))) {repeat.setError("Пароли различаются");return;}
+            if (!store.resetPassword(string(login),string(code),string(pass).toCharArray())) {
+                code.setError("Проверьте логин и код");return;
+            }
+            hideKeyboard();account(false);toast("Пароль изменён. После входа получите новый код.");
+        }),12);
+    }
+
+    private void syncScreen() {
+        startScreen("Синхронизация дневника",this::profile);
+        long account=owner;
+        boolean active=SyncJob.active(prefs,account);
+        message("Один код объединяет дневники на устройствах. На компьютер передаются названия, даты, граммы и КБЖУ. Фото остаются на устройстве.");
+        int count=DiarySync.pending(store.getReadableDatabase(),account);
+        section("Изменений в очереди · "+count);
+        if (active) {
+            message(prefs.getString("syncBase"+account,""));
+            message(prefs.getString("syncState"+account,"Подключение…"));
+            ui.add(body,ui.action("Синхронизировать",true,()->syncNow(account)),12);
+            ui.add(body,ui.action("Отключить обмен",false,()->{
+                prefs.edit().remove("syncKey"+account).remove("syncBase"+account).remove("syncState"+account).apply();
+                SyncJob.cancel(this);syncScreen();
+            }),8);
+        } else {
+            message("Запустите сервер с параметром --sync. Одному дневнику соответствует один код из файла pairing.txt.");
+            EditText server=ui.field(body,"Локальный сервер",prefs.getString("server",DEFAULT_SERVER),false);
+            EditText code=ui.field(body,"Код подключения","",false);
+            code.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            ui.add(body,ui.action("Включить обмен",true,()->{
+                String key=string(code).toLowerCase(Locale.ROOT);
+                if (!DiarySync.validServer(string(server))) {server.setError("Используйте 10.0.2.2 или 127.0.0.1 по USB");return;}
+                if (!key.matches("[0-9a-f]{32}")) {code.setError("Нужны 32 символа из pairing.txt");return;}
+                String fingerprint=android.util.Base64.encodeToString(Store.digest(key),android.util.Base64.NO_WRAP);
+                if (prefs.getLong("paired"+fingerprint,account)!=account ||
+                        !prefs.getString("binding"+account,fingerprint).equals(fingerprint)) {
+                    code.setError("Дневник уже связан с другим кодом или аккаунтом");return;
+                }
+                prefs.edit().putString("syncKey"+account,key).putString("syncBase"+account,string(server)).apply();
+                hideKeyboard();syncScreen();syncNow(account);
+            }),12);
+        }
+    }
+
+    private void syncNow(long account) {
+        int generation=screenGeneration;
+        toast("Синхронизация…");
+        requests.execute(()->{
+            if (SyncJob.runSync(getApplicationContext(),account)) SyncJob.schedule(getApplicationContext(),account);
+            runOnUiThread(()->{
+                if (!isDestroyed() && !isFinishing() && screenGeneration==generation && account==owner) syncScreen();
+            });
+        });
     }
 
     private void photoScreen() {
@@ -636,12 +841,17 @@ public final class MainActivity extends Activity {
         ui.add(body,state,12);
         final int requestScreen=screenGeneration;
         final String base=prefs.getString("server",DEFAULT_SERVER);
+        long account=owner;
         requests.execute(()->{
-            try {
-                List<String> guesses=PhotoApi.recognize(base,photo);
+            try (Store cache=new Store(getApplicationContext())) {
+                String fingerprint=base+"|"+android.util.Base64.encodeToString(
+                        java.security.MessageDigest.getInstance("SHA-256").digest(photo),android.util.Base64.NO_WRAP);
+                List<String> cached=cache.cachedLabels(account,fingerprint);
+                List<String> guesses=cached!=null?cached:PhotoApi.recognize(base,photo);
+                if (cached==null) cache.cacheLabels(account,fingerprint,guesses);
                 runOnUiThread(()->{
                     if (isFinishing()||isDestroyed()||screenGeneration!=requestScreen) return;
-                    state.setText(guesses.isEmpty() ? "Продукты не распознаны." : "Выберите продукт из справочника.");
+                    state.setText(cached!=null?"Из кэша · выберите продукт":guesses.isEmpty() ? "Продукты не распознаны." : "Выберите продукт из справочника.");
                     for (String guess:guesses) {
                         ui.add(body,ui.action(guess,false,()->pickRecognized(guess,photo)),8);
                     }
@@ -660,7 +870,7 @@ public final class MainActivity extends Activity {
 
     private void pickRecognized(String guess,byte[] photo) {
         chooseProduct("Подтвердите продукт",guess,p->
-            mealForm(p.name(),p.per100(),0,100,LocalDate.now().toString(),photo,this::photoScreen));
+            mealForm(p.name(),p.per100(),0,100,portionDate(),photo,this::photoScreen));
     }
 
     private void pickPhoto(boolean camera,Consumer<byte[]> result) {
@@ -758,7 +968,7 @@ public final class MainActivity extends Activity {
     private void showNutrition(LinearLayout into,Nutrition n) {
         LinearLayout panel=ui.panel();
         ui.add(panel,ui.text(f(n.calories)+" ккал",23,ui.ink,true),0);
-        ui.add(panel,macroColumns(n),5);
+        ui.add(panel,ui.macros(n),5);
         ui.add(into,panel,8);
     }
 
@@ -770,8 +980,10 @@ public final class MainActivity extends Activity {
     }
 
     private void card(LinearLayout into,String title,String subtitle,Runnable action) {
-        LinearLayout item=ui.panel();
-        ui.pressable(item,ui.card,ui.border,12);
+        ui.rule(into);
+        LinearLayout item=ui.column();
+        item.setPadding(0,ui.dp(3),0,ui.dp(6));
+        ui.pressable(item,ui.surface,0,6);
         ui.add(item,ui.text(title,17,ui.ink,true),0);
         ui.add(item,ui.text(subtitle,13,ui.muted,false),2);
         item.setOnClickListener(v->action.run());

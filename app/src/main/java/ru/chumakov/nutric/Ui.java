@@ -1,6 +1,7 @@
 package ru.chumakov.nutric;
 
 import android.content.Context;
+import static ru.chumakov.nutric.DiaryView.f;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -19,13 +20,13 @@ final class Ui {
 
     Ui(Context context, boolean dark) {
         this.context = context;
-        surface = color(dark ? "#141C18" : "#F5F5EF");
+        surface = color(dark ? "#121C1A" : "#FBFBF8");
         card = color(dark ? "#202B24" : "#FFFFFF");
-        ink = color(dark ? "#F0F5ED" : "#172C22");
-        muted = color(dark ? "#BACAC0" : "#4D6053");
-        green = color(dark ? "#AFE3B7" : "#285B43");
+        ink = color(dark ? "#F0F5ED" : "#192A27");
+        muted = color(dark ? "#BACAC0" : "#485C55");
+        green = color(dark ? "#AFE3B7" : "#12604D");
         onGreen = color(dark ? "#142C20" : "#FFFFFF");
-        mint = color(dark ? "#293A2D" : "#E8F0E2");
+        mint = color(dark ? "#243C33" : "#DEEEE6");
         border = color(dark ? "#445748" : "#CBD6C9");
         red = color(dark ? "#FFAFA5" : "#A4312A");
     }
@@ -62,9 +63,9 @@ final class Ui {
     TextView action(String label, boolean primary, Runnable click) {
         TextView v = text(label, 15, primary ? onGreen : green, true);
         v.setGravity(Gravity.CENTER);
-        v.setPadding(dp(13), dp(10), dp(13), dp(10));
+        v.setPadding(dp(8), dp(10), dp(8), dp(10));
         v.setMinHeight(dp(48));
-        pressable(v, primary ? green : card, primary ? 0 : border, 10);
+        pressable(v, primary ? green : card, primary ? 0 : border, 6);
         v.setOnClickListener(ignored -> click.run());
         v.setFocusable(true);
         v.setAccessibilityDelegate(new View.AccessibilityDelegate() {
@@ -88,7 +89,7 @@ final class Ui {
         e.setSingleLine(true);
         e.setPadding(dp(13), dp(9), dp(13), dp(9));
         e.setMinHeight(dp(47));
-        e.setBackground(shape(card, border, 8));
+        e.setBackground(shape(card, border, 6));
         return e;
     }
 
@@ -128,10 +129,47 @@ final class Ui {
         row.addView(item, p);
     }
 
+    void rule(LinearLayout into) {
+        View line=new View(context);
+        line.setBackgroundColor(border);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(1));
+        lp.topMargin=dp(7);
+        into.addView(line,lp);
+    }
+
+    // Resize in place so rotations preserve the keyboard, selection and form contents.
+    void adapt(LinearLayout panels,LinearLayout left,LinearLayout right) {
+        panels.addView(left);
+        panels.addView(right);
+        panels.addOnLayoutChangeListener((v,x,y,r,b,ox,oy,or,ob)->{
+            boolean wide=r-x>=dp(570);
+            if (r==x || (ox!=or && wide==(panels.getOrientation()==LinearLayout.HORIZONTAL))) return;
+            panels.setOrientation(wide?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
+            left.setLayoutParams(new LinearLayout.LayoutParams(wide?0:-1,-2,wide?1:0));
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(wide?0:-1,-2,wide?1:0);
+            lp.leftMargin=wide?dp(30):0;
+            lp.topMargin=wide?0:dp(12);
+            right.setLayoutParams(lp);
+        });
+    }
+
+    View macros(Nutrition n) {
+        LinearLayout row=row();
+        String[] names={"Белки","Жиры","Углеводы"};
+        double[] values={n.protein,n.fat,n.carbs};
+        for (int i=0;i<names.length;i++) {
+            LinearLayout stack=column();
+            add(stack,text(names[i],13,muted,false),0);
+            add(stack,text(f(values[i])+" г",18,ink,true),1);
+            weighted(row,stack,0);
+        }
+        return row;
+    }
+
     LinearLayout panel() {
         LinearLayout cardView = column();
         cardView.setPadding(dp(14), dp(11), dp(14), dp(11));
-        cardView.setBackground(shape(card, border, 12));
+        cardView.setBackground(shape(card, border, 6));
         return cardView;
     }
 }
